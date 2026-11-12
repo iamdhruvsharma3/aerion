@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { AgentRun, AgentProposal, RunInput } from "../../lib/agents/schema";
+import type { AgentRun, AgentProposal, RunInput, Citation } from "../../lib/agents/schema";
 import type { DiscoveryResult, LeadValues } from "../../lib/discovery/schema";
 import { pool, transaction, workspaceFor, type Scope } from "../db";
 import { readSource, readWorkspace } from "../repository";
@@ -27,7 +27,7 @@ describe.skipIf(!testUrl)("Public discovery, retained evidence and founder revie
     aircraftModel: "Airbus A319",
     geography: null,
     contactName: null,
-    email: "fixture@example.com",
+    email: null,
     phone: null,
     summary:
       "The fictional listing supports a seller research lead. Current availability and authority remain unconfirmed.",
@@ -81,16 +81,23 @@ describe.skipIf(!testUrl)("Public discovery, retained evidence and founder revie
       };
       const page = (await tools.invoke("inspect_discovery_source", {
         resultId: manifest.results[0].id,
-      })) as { sourceId: string; resultId: string; text: string };
+      })) as {
+        sourceId: string;
+        resultId: string;
+        passages: (Citation & { citationRef: string })[];
+      };
       const proposal: AgentProposal = {
         title: "Review fictional aircraft listing",
         reason:
           "The inspected publisher passage states an aircraft for sale and its organization's business email.",
         action: { type: "lead", resultId: page.resultId, sourceId: page.sourceId, values },
-        citations: [{ sourceId: page.sourceId, page: 1, quote: page.text }],
+        citations: page.passages.map(({ citationRef: _ref, ...citation }) => citation),
       };
       firstProposal ??= proposal;
-      await tools.invoke("propose_action", proposal);
+      await tools.invoke("propose_action", {
+        ...proposal,
+        citations: page.passages.map(({ citationRef }) => ({ citationRef })),
+      });
       return {
         report: {
           summary: "Inspected a fictional publisher page for engineering acceptance.",
@@ -116,6 +123,9 @@ describe.skipIf(!testUrl)("Public discovery, retained evidence and founder revie
     const db = await pool().connect();
     try {
       await db.query("begin");
+      const workspaceIds = (
+        await db.query("select id from aerion.workspaces where owner_id=any($1::uuid[])", [actors])
+      ).rows.map((row) => row.id);
       for (const table of [
         "activity",
         "lead_drafts",
@@ -131,7 +141,7 @@ describe.skipIf(!testUrl)("Public discovery, retained evidence and founder revie
         "sources",
       ])
         await db.query(`delete from aerion.${table} where workspace_id=any($1::uuid[])`, [
-          [a.workspaceId, b.workspaceId],
+          workspaceIds,
         ]);
       await db.query("delete from aerion.workspaces where owner_id=any($1::uuid[])", [actors]);
       await db.query("commit");
@@ -189,7 +199,7 @@ describe.skipIf(!testUrl)("Public discovery, retained evidence and founder revie
     const center = await readDiscoveryCenter(a);
     expect(center.counts.saved).toBe(1);
     expect(center.counts.pending).toBe(0);
-    expect(center.leads[0].values.email).toBe("fixture@example.com");
+    expect(center.leads[0].values.email).toBeNull();
     const workspace = await readWorkspace(a);
     expect(workspace.data.contacts).toHaveLength(0);
     expect(workspace.data.aircraft).toHaveLength(0);
@@ -292,6 +302,96 @@ describe.skipIf(!testUrl)("Public discovery, retained evidence and founder revie
           .rows[0],
     );
     expect(stored.original.toString()).toBe(response);
+  });
+  it("recovers from a page without sale wording using another inspected primary source, without mixing citations", async () => {
+    const actor = randomUUID();
+    actors.push(actor);
+    const scenario = await workspaceFor(actor);
+    vi.mocked(collector.fetchPublicSource)
+      .mockImplementationOnce(async (url) => ({
+        original: Buffer.from(
+          "<html><main>Fictional Atlas Aviation\nAirbus A319 specifications\nPrice on request. Make an offer.</main></html>",
+        ),
+        contentType: "text/html",
+        url,
+      }))
+      .mockImplementationOnce(async (url) => ({ original, contentType: "text/html", url }));
+    let selectedSource = "";
+    vi.mocked(model.runModel).mockImplementationOnce(async (tools) => {
+      const manifest = (await tools.invoke("discover_sources", {})) as {
+        results: DiscoveryResult[];
+      };
+      const pages: {
+        sourceId: string;
+        resultId: string;
+        passages: (Citation & { citationRef: string })[];
+      }[] = [];
+      for (const result of manifest.results)
+        pages.push(
+          (await tools.invoke("inspect_discovery_source", { resultId: result.id })) as {
+            sourceId: string;
+            resultId: string;
+            passages: (Citation & { citationRef: string })[];
+          },
+        );
+      const proposal = (page: (typeof pages)[number]) => ({
+        title: "Fictional seller source recovery",
+        reason: "Fictional source selection after an explicit availability check.",
+        action: {
+          type: "lead",
+          sourceId: page.sourceId,
+          resultId: page.resultId,
+          values: { ...values, email: null },
+        },
+        citations: page.passages.map(({ citationRef }) => ({ citationRef })),
+      });
+      await expect(tools.invoke("propose_action", proposal(pages[0]))).rejects.toThrow(
+        /explicit quoted sale or lease/,
+      );
+      selectedSource = pages[1].sourceId;
+      await tools.invoke("propose_action", proposal(pages[1]));
+      return {
+        report: {
+          summary: "Fictional proposal recovered using its own inspected sale source.",
+          findings: [],
+          limitations: ["Fictional test only."],
+        },
+        usage: { requests: 0, inputTokens: 0, outputTokens: 0 },
+      };
+    });
+    const run = await enqueueAgent(
+      scenario,
+      input({
+        discovery: {
+          side: "Seller",
+          target: "Airbus A319",
+          market: "Any",
+          region: "",
+          method: "urls",
+          query: "",
+          urls: [
+            `https://aviation.example.com/specs-${randomUUID()}`,
+            `https://aviation.example.com/sale-${randomUUID()}`,
+          ],
+          freshness: "any",
+        },
+      }),
+    );
+    await processNextAgent(scenario);
+    const detail = await readAgentRun(scenario, run.id);
+    expect(detail.status).toBe("review");
+    expect(detail.proposals).toHaveLength(1);
+    expect(
+      detail.proposals[0].citations.every((citation) => citation.sourceId === selectedSource),
+    ).toBe(true);
+    const rejected = detail.steps.find(
+      (step) => step.tool === "propose_action" && (step.output as { error?: string }).error,
+    );
+    if (!rejected) throw new Error("Expected retained source-selection failure.");
+    expect((rejected.output as { error: string }).error).toContain(selectedSource);
+    expect((rejected.output as { error: string }).error).toContain(
+      "Other already-inspected sources",
+    );
   });
   it("does not repeat a failed paid search and rejects private URLs or mismatched roles before enqueueing", async () => {
     const failedSearch = vi.fn().mockResolvedValue(new Response("Account error", { status: 429 }));

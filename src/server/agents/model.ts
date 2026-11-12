@@ -2,7 +2,7 @@ import type { ResponseInputItem } from "openai/resources/responses/responses";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import { zodTextFormat } from "openai/helpers/zod";
 import { ZodError } from "zod";
-import { reportSchema, type AgentReport } from "../../lib/agents/schema";
+import type { AgentReport } from "../../lib/agents/schema";
 import { reportRepairPassages, validateReport } from "./evidence";
 import { agentById } from "../../lib/agents/catalog";
 import { modelClient, chatGenerationOptions } from "./providers";
@@ -20,9 +20,12 @@ function instructions(tools: AgentTools) {
     tools.run.input.discovery?.side === "Buyer" && tools.run.input.discovery.purpose !== "contacts"
       ? `\nBuyer search intent: ${tools.run.input.discovery.buyerIntent ?? "Demand"}. Demand permits only Stated demand leads from explicit wanted/purchase/procurement requests. Fleet permits only Fleet activity. Profiles permits only Business profile research targets. Use titles/snippets to prioritize relevant results, but cite retained publisher text for all facts. Seller listing pages do not establish buyer demand.`
       : "";
-  const discovery = tools.run.input.discovery
-    ? `\nAuthorized discovery scope: ${JSON.stringify(tools.run.input.discovery)}. Search this exact saved request. Focus on the target and market. Every non-null identity/contact/location value must appear literally in YOUR submitted quotes. If the organization name occurs in a different paragraph, add that paragraph as a separate citation. Keep the organization's exact name without '(broker)' or other annotations; explain its role in the summary. Geography must be null unless stated in a quote; Any/Worldwide/search settings are not geography evidence. Inspect original pages, propose relevant leads, then finish the report. You have six model requests total: discover, inspect, propose, correct if needed, finish. Make compact parallel inspection calls when supported. A model classification or summary is analysis, not verification.`
+  let discovery = tools.run.input.discovery
+    ? `\nAuthorized discovery scope: ${JSON.stringify(tools.run.input.discovery)}. Search this exact saved request. Focus on the target and market. Inspected pages return passages with citationRef, sourceId, page and quote. Prefer citations: [{"citationRef":"<returned reference>"}] in propose_action and report findings; Aerion resolves the reference to the exact retained passage. Never combine separate excerpts into one quote or invent a reference. A lead or contact-enrichment proposal must cite ONLY its action.sourceId from its inspected resultId. Use other inspected sources in separate report findings, not that proposal. Aircraft listing needs literal sale/lease availability wording; pricing/offer buttons alone do not meet that rule. If one inspected page lacks required evidence, choose another inspected result and change the primary resultId/sourceId, values and citations together. Do not repeat unchanged rejected calls. Every non-null identity/contact/location value must appear literally in the selected passages. A representative's contact belongs to that representative, not its undisclosed client. Keep the organization's exact printed name without role annotations; explain its role in the summary. Masked email text such as [email protected] is not an address: use null. Geography must be null unless stated; search settings are not evidence. Inspect original pages, propose supported leads, then finish. You have six requests: discover, inspect, propose, correct if needed, finish. Batch independent inspections. A model classification or summary is analysis, not verification.`
     : "";
+  if (tools.run.input.discovery && tools.run.input.discovery.purpose !== "contacts")
+    discovery +=
+      "\nInitial discovery is an identity-only research step: set contactName, email, phone and geography to null in every lead proposal, even if another page has contact data. The tool schema requires null for these fields. Published contacts can be described in separately cited findings; the saved lead has its own later contact-enrichment workflow. Missing text means not found in the retained passage, not proof that a publisher has no contact details.";
   const recordAttribution =
     "For a finding based only on saved workflow/accounting records (status, cycle, review attribution, invoice or receipt balance), state that it is a founder-recorded value from case_context and use citations: [] unless an original passage independently states the claim. A sourceId attached to a record is a document link, not a quotation of that record's metadata. Never append a record summary to an original document quote. For original publisher or technical source claims, copy a continuous exact source_passages/excerpt quote with its actual sourceId and page. Keep findings concise and retrieve only passages needed for an actual source claim.";
   const compact = ["due-diligence", "deal-coordination"].includes(tools.run.agentId)
@@ -41,10 +44,14 @@ export async function runModel(
   if (run.provider === "rules" || !run.model)
     throw new HttpError(503, "A live model is required for this provider.");
   const client = modelClient(run.provider);
+  const modelReportSchema = tools.reportParameters();
   let totalCharacters = 0;
   const resultFor = async (name: string, argumentsText: string) => {
-    if (argumentsText.length > 20000)
-      return JSON.stringify({ error: "Tool arguments exceed 20,000 characters." });
+    if (argumentsText.length > 20000) {
+      const feedback = { error: "Tool arguments exceed 20,000 characters." };
+      await tools.trace(name, { argumentsLength: argumentsText.length }, feedback);
+      return JSON.stringify(feedback);
+    }
     try {
       const output = JSON.stringify(await tools.invoke(name, JSON.parse(argumentsText)));
       totalCharacters += output.length;
@@ -53,12 +60,26 @@ export async function runModel(
       return output;
     } catch (error) {
       if (tools.signal.aborted) throw error;
-      return JSON.stringify({
+      const feedback = {
         error:
           error instanceof HttpError
             ? error.message
             : "The tool request failed validation or execution. Revise the request using granted tools and retained evidence.",
-      });
+        ...(error instanceof ZodError
+          ? {
+              schemaIssues: error.issues.slice(0, 8).map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message.slice(0, 240),
+              })),
+            }
+          : {}),
+        ...(error instanceof SyntaxError
+          ? { instruction: "Return valid JSON matching the tool schema." }
+          : {}),
+      };
+      if (error instanceof SyntaxError)
+        await tools.trace(name, { invalidArguments: argumentsText.slice(0, 2000) }, feedback);
+      return JSON.stringify(feedback);
     }
   };
   if (run.provider === "openai") {
@@ -81,7 +102,7 @@ export async function runModel(
           tools: tools.definitions(),
           parallel_tool_calls: true,
           max_output_tokens: 3500,
-          text: { format: zodTextFormat(reportSchema, "aerion_agent_report") },
+          text: { format: zodTextFormat(modelReportSchema, "aerion_agent_report") },
         },
         { signal: tools.signal },
       );
@@ -96,7 +117,7 @@ export async function runModel(
           throw new Error("The model returned no report or declined this task.");
         return {
           report: validateActionClaim(
-            reportSchema.parse(JSON.parse(response.output_text)),
+            tools.parseReport(JSON.parse(response.output_text)),
             tools.staged.length,
           ),
           usage,
@@ -132,7 +153,7 @@ export async function runModel(
           name: "finish_report",
           description:
             "Submit the final evidence-linked report after using the granted tools. Call this alone, never alongside other tools. This does not change business records.",
-          parameters: zodTextFormat(reportSchema, "aerion_agent_report").schema,
+          parameters: zodTextFormat(modelReportSchema, "aerion_agent_report").schema,
         },
       });
       messages[0] = {
@@ -171,7 +192,7 @@ export async function runModel(
                   type: "json_schema" as const,
                   json_schema: {
                     name: "aerion_agent_report",
-                    schema: zodTextFormat(reportSchema, "aerion_agent_report").schema,
+                    schema: zodTextFormat(modelReportSchema, "aerion_agent_report").schema,
                     strict: true,
                   },
                 },
@@ -203,7 +224,7 @@ export async function runModel(
         if (!message.content) throw new Error("The model provider returned no report.");
         return {
           report: validateActionClaim(
-            reportSchema.parse(JSON.parse(message.content)),
+            tools.parseReport(JSON.parse(message.content)),
             tools.staged.length,
           ),
           usage,
@@ -222,7 +243,7 @@ export async function runModel(
         let candidate: AgentReport | null = null;
         try {
           const parsed = validateActionClaim(
-            reportSchema.parse(JSON.parse(final.function.arguments)),
+            tools.parseReport(JSON.parse(final.function.arguments)),
             tools.staged.length,
           );
           candidate = parsed;

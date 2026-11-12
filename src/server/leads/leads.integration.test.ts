@@ -91,7 +91,11 @@ describe.skipIf(!testUrl)(
         };
         const page = (await tools.invoke("inspect_discovery_source", {
           resultId: manifest.results[0].id,
-        })) as { resultId: string; sourceId: string; text: string };
+        })) as {
+          resultId: string;
+          sourceId: string;
+          passages: { sourceId: string; page: number; quote: string; citationRef: string }[];
+        };
         let proposal: AgentProposal;
         if (tools.run.input.discovery?.purpose === "contacts") {
           const selected = (await tools.invoke("workspace_context", {})) as {
@@ -118,7 +122,7 @@ describe.skipIf(!testUrl)(
                   "Fictional published business details; relationship and address ownership are not established.",
               },
             },
-            citations: [{ sourceId: page.sourceId, page: 1, quote: page.text }],
+            citations: page.passages.map(({ citationRef: _ref, ...citation }) => citation),
           };
         } else
           proposal = {
@@ -141,9 +145,12 @@ describe.skipIf(!testUrl)(
                   "Fictional sourced demand signal requiring qualification; no real buyer is represented.",
               },
             },
-            citations: [{ sourceId: page.sourceId, page: 1, quote: page.text }],
+            citations: page.passages.map(({ citationRef: _ref, ...citation }) => citation),
           };
-        await tools.invoke("propose_action", proposal);
+        await tools.invoke("propose_action", {
+          ...proposal,
+          citations: page.passages.map(({ citationRef }) => ({ citationRef })),
+        });
         return {
           report: {
             summary: note,

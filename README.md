@@ -210,6 +210,12 @@ The fictional browser acceptance activated an engagement, recorded a USD 1,000 e
 
 ## Operations, bounded usage and acceptance evidence
 
+Discovery model tools return continuous retained passages with run-scoped `citationRef` values. The model can use these references in proposals and report findings instead of retyping long quotations. Aerion expands them into ordinary source/page/quote citations before applying the existing exact-text, identity, intent and source-access checks. Unknown references and references from other runs are rejected. Saved reports, proposals and reviews retain the full citations, without requiring a database migration.
+
+A lead or contact-enrichment proposal still has one inspected primary publisher source. Evidence from another page belongs in a separately attributed report finding. A broker's published business contact is not the represented client's contact, and masked email text must remain null. Failed tool-argument validation is retained in the trace and returned to the model with bounded field-level diagnostics so it can correct a request within the existing run budget.
+
+New live-model discovery proposals seed organization/aircraft identity and research basis; contact name, email, phone and geography are null at this step. Published business details can be included in separately cited report findings, then reviewed through the existing contact-enrichment workflow after the lead is saved. Enrichment retains its own source/party checks and supports the real published contact fields. Existing saved leads, human review and deterministic discovery retain their earlier schemas.
+
 [Operations](http://127.0.0.1:3000/operations) shows a worker heartbeat rather than inferring liveness from configuration. A worker is current within 45 seconds. It displays saved queues, recent failed jobs, ambiguous mail outcomes, missing mailbox setup, availability review reminders and the latest backup verification. Failed attempts remain visible after a successful retry.
 
 Daily defaults are 25 AI jobs, 1,000,000 observed agent-loop tokens, 50 Brave searches and 25 email queue entries, using Asia/Kolkata days. AI jobs include agent runs and model extractions. Extraction token usage and provider billing are outside the observed-agent-token total. Caps stop new work after the relevant bound is reached; in-flight requests can finish. These controls do not promise a currency spending limit. Edit limits or pause new automated work with a recorded note. Local parsing remains available while model/agent work is paused.

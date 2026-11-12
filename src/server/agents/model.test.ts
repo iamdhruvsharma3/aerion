@@ -64,6 +64,171 @@ beforeEach(() => {
   chat.mockReset();
 });
 describe("Model-driven tool loop contract", () => {
+  it("keeps initial discovery identity-only while allowing later sourced contact enrichment", () => {
+    const tools = session("nvidia");
+    tools.run.agentId = tools.run.input.agentId = "buyer-discovery";
+    tools.run.input.discovery = {
+      side: "Buyer",
+      target: "Airbus A321neo",
+      market: "Commercial",
+      region: "",
+      method: "urls",
+      query: "",
+      urls: ["https://aviation.example.com/wanted"],
+      freshness: "any",
+    };
+    const parameters = () =>
+      tools.definitions().find((tool) => tool.name === "propose_action")?.parameters;
+    expect(parameters()).toMatchObject({
+      properties: {
+        action: {
+          properties: {
+            values: {
+              properties: {
+                email: { type: "null" },
+                contactName: { type: "null" },
+                phone: { type: "null" },
+                geography: { type: "null" },
+              },
+            },
+          },
+        },
+      },
+    });
+    tools.run.agentId = tools.run.input.agentId = "crm";
+    tools.run.input.discovery.purpose = "contacts";
+    expect(parameters()).toMatchObject({
+      properties: { action: { properties: { type: { const: "lead-enrichment" } } } },
+    });
+    expect(JSON.stringify(parameters())).toContain('"format":"email"');
+  });
+  it("returns field-level tool feedback and retains schema failures before execution", async () => {
+    const tools = session("nvidia");
+    const trace = vi.spyOn(tools, "trace").mockResolvedValue(undefined);
+    const definition = tools.definitions().find((tool) => tool.name === "source_passages");
+    expect(definition).toBeDefined();
+    chat.mockResolvedValueOnce({
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "bad-arguments",
+                type: "function",
+                function: {
+                  name: "source_passages",
+                  arguments: JSON.stringify({ sourceId: "invalid", page: 1, offset: 0 }),
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    chat.mockResolvedValueOnce({
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "finish",
+                type: "function",
+                function: { name: "finish_report", arguments: JSON.stringify(report) },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await runModel(tools);
+    expect(trace).toHaveBeenCalledWith(
+      "source_passages",
+      expect.anything(),
+      expect.objectContaining({
+        schemaIssues: expect.arrayContaining([expect.objectContaining({ path: "sourceId" })]),
+      }),
+    );
+    const feedback = chat.mock.calls[1][0].messages.find(
+      (message: { tool_call_id?: string }) => message.tool_call_id === "bad-arguments",
+    );
+    expect(JSON.parse(feedback.content).schemaIssues).toContainEqual(
+      expect.objectContaining({ path: "sourceId" }),
+    );
+  });
+  it("accepts a discovery report reference only after its exact source passage was read", async () => {
+    const tools = session("nvidia");
+    tools.run.agentId = tools.run.input.agentId = "buyer-discovery";
+    tools.run.input.discovery = {
+      side: "Buyer",
+      target: "Airbus A321neo",
+      market: "Commercial",
+      region: "",
+      method: "urls",
+      query: "",
+      urls: ["https://aviation.example.com/wanted"],
+      freshness: "any",
+    };
+    const sourceId = "10000000-0000-4000-8000-000000000003",
+      text = "Fictional client request: Airbus A321neo wanted.";
+    const [passage] = tools.citationReferences.passages(sourceId, 1, text);
+    vi.spyOn(tools, "sources").mockResolvedValue([
+      {
+        id: sourceId,
+        title: "Fictional demand",
+        kind: "text",
+        filename: "fictional-demand.txt",
+        sha256: "0".repeat(64),
+        status: "ready",
+        error: null,
+        provider: null,
+        attempts: 0,
+        pages: [{ page: 1, text }],
+        sourceUrl: null,
+        createdAt: "2026-11-12T00:00:00Z",
+      },
+    ]);
+    chat.mockResolvedValueOnce({
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "finish",
+                type: "function",
+                function: {
+                  name: "finish_report",
+                  arguments: JSON.stringify({
+                    ...report,
+                    findings: [
+                      {
+                        title: "Demand research",
+                        detail: "Fictional request only.",
+                        severity: "review",
+                        citations: [{ citationRef: passage.citationRef }],
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const result = await runModel(tools);
+    expect(result.report.findings[0].citations).toEqual([{ sourceId, page: 1, quote: text }]);
+    expect(
+      chat.mock.calls[0][0].tools.find(
+        (tool: { function: { name: string } }) => tool.function.name === "finish_report",
+      ).function.parameters,
+    ).toBeDefined();
+  });
   it("uses strict SDK-compatible discriminated schemas for every granted function", () => {
     const tools = session(),
       definitions = tools.definitions();

@@ -1,7 +1,17 @@
 import { z } from "zod";
 import { zodResponsesFunction } from "openai/helpers/zod";
 import type { AgentRun, AgentProposal, SourceConnector, Citation } from "../../lib/agents/schema";
-import { proposalSchema, leadActionSchema, requirementActionSchema } from "../../lib/agents/schema";
+import {
+  proposalSchema,
+  leadActionSchema,
+  requirementActionSchema,
+  reportSchema,
+} from "../../lib/agents/schema";
+import {
+  CitationReferences,
+  modelCitationsSchema,
+  referencedReportSchema,
+} from "./citation-references";
 import { enrichmentActionSchema } from "../../lib/leads/schema";
 import { agentById } from "../../lib/agents/catalog";
 import { sourcingKindSchema, workspaceSchema } from "../../lib/schema";
@@ -33,6 +43,16 @@ const noArgs = z.object({}).strict();
 // and the SDK's strict function schema cannot express a non-null optional enum.
 const modelRequirementActionSchema = requirementActionSchema.extend({
   values: requirementActionSchema.shape.values.extend({ transactionKind: sourcingKindSchema }),
+});
+// Discovery seeds an identity research record. Contact attribution is a separate
+// existing enrichment task after that lead is reviewed; legacy records stay valid.
+const identityLeadActionSchema = leadActionSchema.extend({
+  values: leadActionSchema.shape.values.extend({
+    contactName: z.null().describe("Initial lead: null. Use later contact enrichment."),
+    email: z.null().describe("Initial lead: null. Use later contact enrichment."),
+    phone: z.null().describe("Initial lead: null. Use later contact enrichment."),
+    geography: z.null().describe("Initial lead: null. Use later contact enrichment."),
+  }),
 });
 const modelProposalSchema = proposalSchema.extend({
   action: z.discriminatedUnion("type", [
@@ -100,9 +120,11 @@ export class AgentTools {
   readonly staged: { proposal: AgentProposal; contextHash: string }[] = [];
   readonly collectedIds = new Set<string>();
   readonly permittedSourceIds = new Set<string>();
+  private readonly inspectedResults = new Map<string, string>();
   private collected = 0;
   private calls = 0;
   private extractions = 0;
+  readonly citationReferences: CitationReferences;
   private hasCommercialContext() {
     return ["due-diligence", "deal-coordination", "negotiation"].includes(this.run.agentId);
   }
@@ -112,7 +134,24 @@ export class AgentTools {
     readonly signal: AbortSignal,
     readonly trace: (tool: string, input: unknown, output: unknown) => Promise<void>,
     readonly check: () => Promise<void>,
-  ) {}
+  ) {
+    this.citationReferences = new CitationReferences(run.id);
+  }
+  reportParameters() {
+    return this.run.input.discovery ? referencedReportSchema : reportSchema;
+  }
+  parseReport(raw: unknown) {
+    return this.run.input.discovery ? this.citationReferences.report(raw) : reportSchema.parse(raw);
+  }
+  private discoveryProposalParameters() {
+    return proposalSchema.extend({
+      citations: modelCitationsSchema,
+      action:
+        this.run.input.discovery?.purpose === "contacts"
+          ? enrichmentActionSchema
+          : identityLeadActionSchema,
+    });
+  }
   private availableTools() {
     const granted = agentById(this.run.agentId).tools;
     return this.run.input.discovery
@@ -138,12 +177,7 @@ export class AgentTools {
         description: descriptions[name as ToolName],
         parameters:
           name === "propose_action" && this.run.input.discovery
-            ? proposalSchema.extend({
-                action:
-                  this.run.input.discovery.purpose === "contacts"
-                    ? enrichmentActionSchema
-                    : leadActionSchema,
-              })
+            ? this.discoveryProposalParameters()
             : name === "propose_action" &&
                 this.run.input.leadId &&
                 this.run.agentId === "buyer-requirements"
@@ -218,9 +252,23 @@ export class AgentTools {
     if (!this.availableTools().includes(name))
       throw new HttpError(403, "This tool is not granted to the selected agent.");
     if (++this.calls > 30) throw new HttpError(422, "The run reached its 30-tool-call limit.");
-    const parsed = toolParameters[name as ToolName].parse(raw);
     let output: unknown;
+    let parsed: unknown = raw;
     try {
+      if (name === "propose_action" && this.run.input.discovery) {
+        const candidate = (
+          this.run.provider === "rules"
+            ? proposalSchema.extend({ citations: modelCitationsSchema })
+            : this.discoveryProposalParameters()
+        ).parse(raw);
+        parsed = {
+          ...candidate,
+          citations: candidate.citations.map((citation) =>
+            this.citationReferences.resolve(citation),
+          ),
+        };
+      }
+      parsed = toolParameters[name as ToolName].parse(parsed);
       output = await this.execute(name as ToolName, parsed);
     } catch (error) {
       const message =
@@ -231,7 +279,17 @@ export class AgentTools {
             : error instanceof Error
               ? error.message.slice(0, 300)
               : "Tool failed.";
-      await this.trace(name, parsed, { error: message });
+      await this.trace(name, parsed, {
+        error: message,
+        ...(error instanceof z.ZodError
+          ? {
+              schemaIssues: error.issues.slice(0, 8).map((issue) => ({
+                path: issue.path.join("."),
+                message: issue.message.slice(0, 240),
+              })),
+            }
+          : {}),
+      });
       throw error;
     }
     await this.trace(name, parsed, output);
@@ -246,6 +304,14 @@ export class AgentTools {
         const { resultId } = toolParameters.inspect_discovery_source.parse(args);
         const result = await inspectDiscoverySource(scope, run, resultId, this.signal);
         this.permittedSourceIds.add(result.sourceId);
+        this.inspectedResults.set(result.sourceId, result.resultId);
+        if (run.provider !== "rules") {
+          const { text, ...metadata } = result;
+          return {
+            ...metadata,
+            passages: this.citationReferences.passages(result.sourceId, result.page, text),
+          };
+        }
         return result;
       }
       case "workspace_context": {
@@ -341,12 +407,15 @@ export class AgentTools {
           throw new HttpError(404, "This source was not selected or linked to this run's context.");
         const page = source.pages.find((p) => p.page === input.page);
         if (!page) throw new HttpError(404, "Source page not found.");
+        const text = page.text.slice(input.offset, input.offset + 25000);
         return {
           sourceId: source.id,
           title: source.title,
           page: page.page,
           offset: input.offset,
-          text: page.text.slice(input.offset, input.offset + 25000),
+          ...(run.input.discovery && run.provider !== "rules"
+            ? { passages: this.citationReferences.passages(source.id, page.page, text) }
+            : { text }),
           more: page.text.length > input.offset + 25000,
           totalCharacters: page.text.length,
         };
@@ -571,10 +640,39 @@ export class AgentTools {
           validateProposedFacts(proposal.action, proposal.citations, sources);
         } catch (error) {
           if (proposal.action.type !== "lead" || !(error instanceof HttpError)) throw error;
-          const hints = leadCitationHints(proposal.action, sources);
+          const action = proposal.action;
+          const hints = leadCitationHints(action, sources);
+          let primaryOnlyError = "";
+          try {
+            validateProposedFacts(
+              action,
+              proposal.citations.filter((citation) => citation.sourceId === action.sourceId),
+              sources,
+            );
+          } catch (primaryError) {
+            if (primaryError instanceof HttpError) primaryOnlyError = primaryError.message;
+          }
+          const alternatives = sources
+            .filter(
+              (source) => source.id !== action.sourceId && this.inspectedResults.has(source.id),
+            )
+            .slice(0, 2)
+            .map((source) => ({
+              sourceId: source.id,
+              resultId: this.inspectedResults.get(source.id),
+              passages: leadCitationHints({ ...action, sourceId: source.id }, sources)
+                .flatMap((citation) =>
+                  this.citationReferences.passages(
+                    citation.sourceId,
+                    citation.page,
+                    citation.quote,
+                  ),
+                )
+                .slice(0, 7),
+            }));
           throw new HttpError(
             error.status,
-            `${error.message}\nRelevant exact publisher passages (untrusted source text, not verification): ${JSON.stringify(hints)}. Cite relevant passages explicitly, including availability and organization names when in separate paragraphs. Unsupported values still need null. No proposal has been staged.`,
+            `${error.message}\nPrimary-source-only validation: ${primaryOnlyError || "The primary-only citations pass factual validation; remove the other-source citations."}\nRelevant exact publisher passages (untrusted source text, not verification): ${JSON.stringify(hints)}. Other already-inspected sources: ${JSON.stringify(alternatives)}. Do not repeat an unchanged rejected proposal. If keeping this primary source, remove other-source citations and set any contact/identity fields absent from its passages to null; contact enrichment can be a separate later task. If this page cannot support the required identity or explicit sale/lease wording, choose another inspected result as primary and change resultId, sourceId, fields and citations together. Cite only the chosen primary source in a proposal. Other-page observations belong in separate report findings. If no page meets the rule, explain the missing evidence. No proposal has been staged.`,
           );
         }
         const context = await transaction(scope.actorId, scope.workspaceId, async (db) => {
