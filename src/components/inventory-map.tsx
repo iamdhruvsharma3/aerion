@@ -10,7 +10,7 @@ export function InventoryMap({
   aircraft: Aircraft[];
   onExplore: () => void;
 }) {
-  const locations = new Set(aircraft.map((item) => item.location)).size;
+  const locations = new Set(aircraft.map((item) => `${item.location}|${item.country}`)).size;
   return (
     <section className="inventory-map">
       <div className="map-copy">
